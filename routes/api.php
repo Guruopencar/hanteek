@@ -193,6 +193,10 @@ Route::prefix('v1')->group(function () {
             Route::get('stripe/key',            [WalletController::class, 'publicKey']);
             Route::post('stripe/deposit',       [WalletController::class, 'depositIntent']);
 
+            // Stripe Connect (payouts)
+            Route::get('connect/status',        [WalletController::class, 'connectStatus']);
+            Route::post('connect/onboard',      [WalletController::class, 'connectOnboard']);
+
             // Payment methods (saved cards)
             Route::get('cards',                          [\App\Http\Controllers\Api\Wallet\PaymentMethodController::class, 'index']);
             Route::post('cards/setup-intent',            [\App\Http\Controllers\Api\Wallet\PaymentMethodController::class, 'setupIntent']);

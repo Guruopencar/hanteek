@@ -6,6 +6,7 @@ use App\Models\PaymentMethod;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Models\Wallet;
+use App\Services\ConnectService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -20,7 +21,7 @@ class StripeService
 {
     private StripeClient $stripe;
 
-    public function __construct()
+    public function __construct(private ConnectService $connect)
     {
         $this->stripe = new StripeClient(config('services.stripe.secret'));
     }
@@ -166,6 +167,10 @@ class StripeService
             case 'payment_method.detached':
                 PaymentMethod::where('stripe_payment_method_id', $event->data->object->id)?->delete();
                 return ['handled' => 'payment_method.detached'];
+
+            case 'account.updated':
+                $this->connect->onAccountUpdated($event->data->object);
+                return ['handled' => 'account.updated'];
 
             default:
                 return ['ignored' => $event->type];

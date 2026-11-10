@@ -24,6 +24,11 @@ class User extends Authenticatable implements HasMedia
         'is_verified', 'is_active',
         'last_login_at', 'referral_code', 'referred_by',
         'stripe_customer_id',
+        'stripe_account_id',
+        'stripe_account_status',
+        'stripe_charges_enabled',
+        'stripe_payouts_enabled',
+        'stripe_requirements',
     ];
 
     protected $hidden = ['password', 'remember_token'];
@@ -33,9 +38,12 @@ class User extends Authenticatable implements HasMedia
         return [
             'email_verified_at' => 'datetime',
             'last_login_at'     => 'datetime',
-            'is_verified'       => 'boolean',
-            'is_active'         => 'boolean',
-            'password'          => 'hashed',
+            'is_verified'           => 'boolean',
+            'is_active'             => 'boolean',
+            'password'              => 'hashed',
+            'stripe_charges_enabled' => 'boolean',
+            'stripe_payouts_enabled' => 'boolean',
+            'stripe_requirements'    => 'array',
         ];
     }
 

@@ -7,6 +7,7 @@ use App\Http\Resources\WalletResource;
 use App\Http\Resources\TransactionResource;
 use App\Models\PaymentMethod;
 use App\Models\Transaction;
+use App\Services\ConnectService;
 use App\Services\StripeService;
 use App\Services\WalletService;
 use Illuminate\Http\JsonResponse;
@@ -18,6 +19,7 @@ class WalletController extends ApiController
     public function __construct(
         private WalletService $walletService,
         private StripeService $stripe,
+        private ConnectService $connect,
     ) {}
 
     public function show(Request $request): JsonResponse
@@ -93,18 +95,50 @@ class WalletController extends ApiController
     public function withdraw(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'amount'     => 'required|numeric|min:10',
-            'requisites' => 'required|array',
-            'account_id' => 'nullable|exists:wallet_accounts,id',
+            'amount' => 'required|numeric|min:10',
         ]);
 
-        $result = $this->walletService->withdraw($request->user(), $data);
+        $user = $request->user();
 
-        if (!$result['success']) {
-            return $this->error($result['message']);
+        if (!$user->stripe_payouts_enabled) {
+            return $this->error('Payouts not enabled — complete onboarding first', 409);
         }
 
-        return $this->success(new TransactionResource($result['transaction']), 'Запит на виведення створено');
+        try {
+            $trx = $this->connect->createWithdrawal($user, (float) $data['amount']);
+            return $this->success(new TransactionResource($trx), 'Виведення виконано');
+        } catch (\Stripe\Exception\ApiErrorException $e) {
+            Log::error('Stripe transfer failed', ['e' => $e->getMessage(), 'user_id' => $user->id]);
+            return $this->error($e->getMessage(), 422);
+        } catch (\Throwable $e) {
+            Log::error('Withdrawal failed', ['e' => $e->getMessage(), 'user_id' => $user->id]);
+            return $this->error('Помилка виводу', 500);
+        }
+    }
+
+    public function connectStatus(Request $request): JsonResponse
+    {
+        return $this->success($this->connect->refreshStatus($request->user()));
+    }
+
+    public function connectOnboard(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'return_url'  => 'required|url',
+            'refresh_url' => 'required|url',
+        ]);
+
+        try {
+            $url = $this->connect->createOnboardingLink(
+                $request->user(),
+                $data['return_url'],
+                $data['refresh_url'],
+            );
+            return $this->success(['url' => $url]);
+        } catch (\Throwable $e) {
+            Log::error('Stripe connect onboarding failed', ['e' => $e->getMessage()]);
+            return $this->error('Не вдалося створити посилання', 500);
+        }
     }
 
     public function transfer(Request $request): JsonResponse
