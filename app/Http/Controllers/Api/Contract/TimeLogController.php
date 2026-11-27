@@ -6,11 +6,15 @@ use App\Http\Controllers\Api\ApiController;
 use App\Models\Contract;
 use App\Models\ContractTask;
 use App\Models\ContractTimeLog;
+use App\Services\BillingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class TimeLogController extends ApiController
 {
+    public function __construct(private BillingService $billing) {}
+
     private function authorizeParticipant(Contract $contract): bool
     {
         $user = auth()->user();
@@ -71,12 +75,23 @@ class TimeLogController extends ApiController
             }
         }
 
-        $log = $contract->timeLogs()->create([
-            ...$data,
-            'user_id' => $request->user()->id,
-        ]);
+        try {
+            [$log, $billing] = DB::transaction(function () use ($contract, $data, $request) {
+                $log = $contract->timeLogs()->create([
+                    ...$data,
+                    'user_id' => $request->user()->id,
+                ]);
+                $billing = $this->billing->billTimeLog($log->fresh('contract'));
+                return [$log, $billing];
+            });
+        } catch (\Throwable $e) {
+            return $this->error('Не вдалося зафіксувати годину: ' . $e->getMessage());
+        }
 
-        return $this->created($log);
+        return $this->created([
+            'log'     => $log,
+            'billing' => $billing,
+        ]);
     }
 
     public function update(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
