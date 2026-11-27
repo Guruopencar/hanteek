@@ -173,10 +173,12 @@ Route::prefix('v1')->group(function () {
 
         // Time Logs (T&M)
         Route::prefix('contracts/{contract}/time-logs')->group(function () {
-            Route::get('/',          [TimeLogController::class, 'index']);
-            Route::post('/',         [TimeLogController::class, 'store']);
-            Route::put('/{log}',     [TimeLogController::class, 'update']);
-            Route::delete('/{log}',  [TimeLogController::class, 'destroy']);
+            Route::get('/',                   [TimeLogController::class, 'index']);
+            Route::post('/',                  [TimeLogController::class, 'store']);
+            Route::put('/{log}',              [TimeLogController::class, 'update']);
+            Route::delete('/{log}',           [TimeLogController::class, 'destroy']);
+            Route::post('/{log}/approve',     [TimeLogController::class, 'approve']);
+            Route::post('/{log}/reject',      [TimeLogController::class, 'reject']);
         });
 
         // Wallet

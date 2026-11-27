@@ -6,6 +6,8 @@ use App\Http\Controllers\Api\ApiController;
 use App\Models\Contract;
 use App\Models\ContractTask;
 use App\Models\ContractTimeLog;
+use App\Models\Project;
+use App\Models\User;
 use App\Services\BillingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,30 +23,56 @@ class TimeLogController extends ApiController
         return $contract->owner_id === $user->id || $contract->developer_id === $user->id;
     }
 
+    /**
+     * Owner or the customer attached to the project (via customer_email) can approve/reject.
+     */
+    private function canApprove(Contract $contract, User $user): bool
+    {
+        if ($contract->owner_id === $user->id) {
+            return true;
+        }
+        $project = Project::where('contract_id', $contract->id)->first()
+            ?? Project::where('owner_id', $contract->owner_id)
+                      ->whereNotNull('customer_email')
+                      ->orderByDesc('id')->first();
+        return $project && $project->customer_email === $user->email;
+    }
+
     private function ensureLogBelongsToContract(ContractTimeLog $log, Contract $contract): bool
     {
         return $log->contract_id === $contract->id;
     }
 
-    public function index(Contract $contract): JsonResponse
+    private function serializeLog(ContractTimeLog $l): array
     {
-        if (!$this->authorizeParticipant($contract)) {
+        $l->loadMissing('user.profile', 'approver.profile', 'task');
+        return [
+            'id'               => $l->id,
+            'hours'            => $l->hours,
+            'description'      => $l->description,
+            'logged_date'      => $l->logged_date?->format('Y-m-d'),
+            'status'           => $l->status,
+            'approved_at'      => $l->approved_at?->toISOString(),
+            'approved_by'      => $l->approver ? ['id' => $l->approver->id, 'full_name' => $l->approver->profile?->full_name] : null,
+            'rejection_reason' => $l->rejection_reason,
+            'user'             => ['id' => $l->user_id, 'full_name' => $l->user->profile?->full_name],
+            'task'             => $l->task ? ['id' => $l->task->id, 'title' => $l->task->title] : null,
+        ];
+    }
+
+    public function index(Request $request, Contract $contract): JsonResponse
+    {
+        if (!$this->authorizeParticipant($contract) && !$this->canApprove($contract, $request->user())) {
             return $this->forbidden();
         }
 
         $logs = $contract->timeLogs()
-            ->with('user.profile', 'task')
+            ->with('user.profile', 'approver.profile', 'task')
+            ->when($request->query('status'), fn($q, $s) => $q->where('status', $s))
             ->orderByDesc('logged_date')
             ->get();
 
-        return $this->success($logs->map(fn($l) => [
-            'id'          => $l->id,
-            'hours'       => $l->hours,
-            'description' => $l->description,
-            'logged_date' => $l->logged_date->format('Y-m-d'),
-            'user'        => ['full_name' => $l->user->profile?->full_name],
-            'task'        => $l->task ? ['id' => $l->task->id, 'title' => $l->task->title] : null,
-        ]));
+        return $this->success($logs->map(fn($l) => $this->serializeLog($l)));
     }
 
     public function store(Request $request, Contract $contract): JsonResponse
@@ -64,34 +92,22 @@ class TimeLogController extends ApiController
             'task_id'     => 'nullable|integer|exists:contract_tasks,id',
         ]);
 
-        // Перевірка що task_id належить цьому контракту
         if (!empty($data['task_id'])) {
             $taskBelongs = ContractTask::where('id', $data['task_id'])
                 ->where('contract_id', $contract->id)
                 ->exists();
-
             if (!$taskBelongs) {
                 return $this->error('Задача не належить цьому контракту');
             }
         }
 
-        try {
-            [$log, $billing] = DB::transaction(function () use ($contract, $data, $request) {
-                $log = $contract->timeLogs()->create([
-                    ...$data,
-                    'user_id' => $request->user()->id,
-                ]);
-                $billing = $this->billing->billTimeLog($log->fresh('contract'));
-                return [$log, $billing];
-            });
-        } catch (\Throwable $e) {
-            return $this->error('Не вдалося зафіксувати годину: ' . $e->getMessage());
-        }
-
-        return $this->created([
-            'log'     => $log,
-            'billing' => $billing,
+        $log = $contract->timeLogs()->create([
+            ...$data,
+            'user_id' => $request->user()->id,
+            'status'  => 'pending_approval',
         ]);
+
+        return $this->created($this->serializeLog($log));
     }
 
     public function update(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
@@ -104,6 +120,10 @@ class TimeLogController extends ApiController
             return $this->forbidden();
         }
 
+        if (!$log->isPending()) {
+            return $this->error('Можна редагувати тільки записи зі статусом pending_approval');
+        }
+
         $data = $request->validate([
             'hours'       => 'sometimes|numeric|min:0.5|max:24',
             'description' => 'nullable|string|max:500',
@@ -111,7 +131,7 @@ class TimeLogController extends ApiController
         ]);
 
         $log->update($data);
-        return $this->success($log->fresh());
+        return $this->success($this->serializeLog($log->fresh()));
     }
 
     public function destroy(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
@@ -124,7 +144,74 @@ class TimeLogController extends ApiController
             return $this->forbidden();
         }
 
+        if (!$log->isPending()) {
+            return $this->error('Можна видалити тільки запис зі статусом pending_approval');
+        }
+
         $log->delete();
         return $this->success(null, 'Запис видалено');
+    }
+
+    /**
+     * Approve a pending time log → runs BillingService (80/10/1.5/1/7.5 split).
+     */
+    public function approve(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
+    {
+        if (!$this->ensureLogBelongsToContract($log, $contract)) {
+            return $this->notFound();
+        }
+        if (!$this->canApprove($contract, $request->user())) {
+            return $this->forbidden('Підтверджувати може тільки власник проекту або замовник');
+        }
+        if (!$log->isPending()) {
+            return $this->error('Запис уже оброблено (status=' . $log->status . ')');
+        }
+
+        try {
+            $billing = DB::transaction(function () use ($log, $request) {
+                $log->update([
+                    'status'      => 'approved',
+                    'approved_by' => $request->user()->id,
+                    'approved_at' => now(),
+                ]);
+                return $this->billing->billTimeLog($log->fresh('contract'));
+            });
+        } catch (\Throwable $e) {
+            return $this->error('Не вдалося провести платіж: ' . $e->getMessage());
+        }
+
+        return $this->success([
+            'log'     => $this->serializeLog($log->fresh()),
+            'billing' => $billing,
+        ], 'Годину підтверджено, платіж розподілено');
+    }
+
+    /**
+     * Reject a pending time log — no money moves.
+     */
+    public function reject(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
+    {
+        if (!$this->ensureLogBelongsToContract($log, $contract)) {
+            return $this->notFound();
+        }
+        if (!$this->canApprove($contract, $request->user())) {
+            return $this->forbidden();
+        }
+        if (!$log->isPending()) {
+            return $this->error('Запис уже оброблено (status=' . $log->status . ')');
+        }
+
+        $data = $request->validate([
+            'rejection_reason' => 'nullable|string|max:500',
+        ]);
+
+        $log->update([
+            'status'           => 'rejected',
+            'approved_by'      => $request->user()->id,
+            'approved_at'      => now(),
+            'rejection_reason' => $data['rejection_reason'] ?? null,
+        ]);
+
+        return $this->success($this->serializeLog($log->fresh()), 'Запис відхилено');
     }
 }
