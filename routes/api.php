@@ -172,6 +172,9 @@ Route::prefix('v1')->group(function () {
         });
 
         // Time Logs (T&M)
+        // Cross-contract approval inbox (owner + customer)
+        Route::get('approvals', [TimeLogController::class, 'inbox']);
+
         Route::prefix('contracts/{contract}/time-logs')->group(function () {
             Route::get('/',                   [TimeLogController::class, 'index']);
             Route::post('/',                  [TimeLogController::class, 'store']);

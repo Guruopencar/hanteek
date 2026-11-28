@@ -75,6 +75,80 @@ class TimeLogController extends ApiController
         return $this->success($logs->map(fn($l) => $this->serializeLog($l)));
     }
 
+    /**
+     * Cross-contract inbox: all time logs the current user can act on.
+     * By default returns pending_approval only; pass ?status=approved|rejected|all to override.
+     */
+    public function inbox(Request $request): JsonResponse
+    {
+        $user   = $request->user();
+        $status = $request->query('status', 'pending_approval');
+
+        // Contracts I own
+        $ownedIds = Contract::where('owner_id', $user->id)->pluck('id');
+
+        // Contracts where I am the customer (projects.customer_email = my email, contract_id set)
+        $customerIds = Project::where('customer_email', $user->email)
+            ->whereNotNull('contract_id')
+            ->pluck('contract_id');
+
+        $contractIds = $ownedIds->merge($customerIds)->unique()->values();
+
+        if ($contractIds->isEmpty()) {
+            return $this->success([
+                'total'   => 0,
+                'pending' => 0,
+                'items'   => [],
+            ]);
+        }
+
+        $query = ContractTimeLog::with(['user.profile', 'approver.profile', 'task', 'contract.developer.profile', 'contract.owner.profile'])
+            ->whereIn('contract_id', $contractIds)
+            ->when($status !== 'all', fn($q) => $q->where('status', $status))
+            ->orderBy('status')
+            ->orderByDesc('logged_date');
+
+        $items = $query->get()->map(function (ContractTimeLog $l) {
+            $base = $this->serializeLog($l);
+            $base['contract'] = [
+                'id'          => $l->contract->id,
+                'title'       => $l->contract->title,
+                'hourly_rate' => $l->contract->hourly_rate,
+                'currency'    => $l->contract->currency,
+                'developer'   => $l->contract->developer ? [
+                    'id'        => $l->contract->developer->id,
+                    'full_name' => $l->contract->developer->profile?->full_name,
+                ] : null,
+            ];
+            $base['payout_preview'] = $this->previewPayout($l);
+            return $base;
+        });
+
+        $pendingCount = ContractTimeLog::whereIn('contract_id', $contractIds)
+            ->where('status', 'pending_approval')
+            ->count();
+
+        return $this->success([
+            'total'   => $items->count(),
+            'pending' => $pendingCount,
+            'items'   => $items,
+        ]);
+    }
+
+    private function previewPayout(ContractTimeLog $l): array
+    {
+        $rate   = (float) ($l->contract->hourly_rate ?? 0);
+        $amount = round(((float) $l->hours) * $rate, 2);
+        return [
+            'amount'     => $amount,
+            'programmer' => round($amount * 0.80, 2),
+            'dev_recruiter' => round($amount * 0.10, 2),
+            'blogger'    => round($amount * 0.015, 2),
+            'ambassador' => round($amount * 0.01, 2),
+            'platform'   => round($amount * 0.075, 2),
+        ];
+    }
+
     public function store(Request $request, Contract $contract): JsonResponse
     {
         if ($contract->developer_id !== $request->user()->id) {
