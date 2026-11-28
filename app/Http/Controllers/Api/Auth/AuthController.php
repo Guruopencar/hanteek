@@ -120,6 +120,22 @@ class AuthController extends ApiController
         return $this->success(null, 'Пароль змінено');
     }
 
+    public function referrer(string $code): JsonResponse
+    {
+        $user = User::where('referral_code', $code)
+            ->with('profile')
+            ->first();
+
+        if (!$user) {
+            return $this->error('Реферальний код не знайдено', 404);
+        }
+
+        return $this->success([
+            'code'      => $user->referral_code,
+            'full_name' => $user->profile?->full_name ?? $user->name,
+        ]);
+    }
+
     public function savePushToken(Request $request): JsonResponse
     {
         $request->validate([

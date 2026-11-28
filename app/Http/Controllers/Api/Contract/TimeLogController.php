@@ -8,10 +8,12 @@ use App\Models\ContractTask;
 use App\Models\ContractTimeLog;
 use App\Models\Project;
 use App\Models\User;
+use App\Notifications\TimeLogNotification;
 use App\Services\BillingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Notification;
 
 class TimeLogController extends ApiController
 {
@@ -181,7 +183,27 @@ class TimeLogController extends ApiController
             'status'  => 'pending_approval',
         ]);
 
+        // Notify approvers (owner + customer if set)
+        $this->notifyApprovers($contract, new TimeLogNotification($log, 'pending'));
+
         return $this->created($this->serializeLog($log));
+    }
+
+    private function notifyApprovers(Contract $contract, TimeLogNotification $n): void
+    {
+        $approvers = collect();
+        if ($contract->owner) $approvers->push($contract->owner);
+
+        $project = Project::where('contract_id', $contract->id)->first()
+            ?? Project::where('owner_id', $contract->owner_id)
+                      ->whereNotNull('customer_email')
+                      ->orderByDesc('id')->first();
+        if ($project && $project->customer_email) {
+            $customer = User::where('email', $project->customer_email)->first();
+            if ($customer && $customer->id !== $contract->owner_id) $approvers->push($customer);
+        }
+
+        Notification::send($approvers->unique('id'), $n);
     }
 
     public function update(Request $request, Contract $contract, ContractTimeLog $log): JsonResponse
@@ -254,6 +276,24 @@ class TimeLogController extends ApiController
             return $this->error('Не вдалося провести платіж: ' . $e->getMessage());
         }
 
+        // Notify developer that hours are approved
+        if ($log->user) {
+            $log->user->notify(new TimeLogNotification($log, 'approved'));
+        }
+
+        // Notify referral chain beneficiaries (dev_recruiter / blogger / ambassador)
+        foreach (['dev_recruiter', 'blogger', 'ambassador'] as $role) {
+            $split = $billing['splits'][$role] ?? null;
+            if (!$split || empty($split['user_id']) || !$split['amount']) continue;
+            $payee = User::find($split['user_id']);
+            if ($payee) {
+                $payee->notify(new TimeLogNotification($log, 'referral_payout', [
+                    'role'   => $role,
+                    'amount' => $split['amount'],
+                ]));
+            }
+        }
+
         return $this->success([
             'log'     => $this->serializeLog($log->fresh()),
             'billing' => $billing,
@@ -285,6 +325,10 @@ class TimeLogController extends ApiController
             'approved_at'      => now(),
             'rejection_reason' => $data['rejection_reason'] ?? null,
         ]);
+
+        if ($log->user) {
+            $log->user->notify(new TimeLogNotification($log->fresh(), 'rejected'));
+        }
 
         return $this->success($this->serializeLog($log->fresh()), 'Запис відхилено');
     }

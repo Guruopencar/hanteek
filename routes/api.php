@@ -23,6 +23,7 @@ use App\Http\Controllers\Api\News\NewsController;
 use App\Http\Controllers\Api\Support\SupportController;
 use App\Http\Controllers\Api\Referral\ReferralController;
 use App\Http\Controllers\Api\Setting\SettingController;
+use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\Admin\AdminUserController;
 use App\Http\Controllers\Api\Admin\AdminContentController;
 use App\Http\Controllers\Api\Admin\AdminFinanceController;
@@ -42,6 +43,7 @@ Route::prefix('v1')->group(function () {
         Route::post('reset-password',   [AuthController::class, 'resetPassword']);
         Route::post('verify-code',      [VerificationController::class, 'verify']);
         Route::post('resend-code',      [VerificationController::class, 'resend']);
+        Route::get('referrer/{code}',   [AuthController::class, 'referrer']);
     });
 
     // Stripe webhook (public — signed by Stripe)
@@ -174,6 +176,11 @@ Route::prefix('v1')->group(function () {
         // Time Logs (T&M)
         // Cross-contract approval inbox (owner + customer)
         Route::get('approvals', [TimeLogController::class, 'inbox']);
+
+        // In-app notifications
+        Route::get('notifications',               [NotificationController::class, 'index']);
+        Route::post('notifications/{id}/read',    [NotificationController::class, 'markRead']);
+        Route::post('notifications/read-all',     [NotificationController::class, 'markAllRead']);
 
         Route::prefix('contracts/{contract}/time-logs')->group(function () {
             Route::get('/',                   [TimeLogController::class, 'index']);
