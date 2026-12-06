@@ -265,16 +265,30 @@ class TimeLogController extends ApiController
 
         try {
             $billing = DB::transaction(function () use ($log, $request) {
-                $log->update([
+                // Row lock → the next concurrent approve for the same log
+                // will block here and then re-read the already-approved status below.
+                $fresh = ContractTimeLog::whereKey($log->id)->lockForUpdate()->first();
+                if (!$fresh) {
+                    throw new \RuntimeException('Time log vanished');
+                }
+                if (!$fresh->isPending()) {
+                    throw new \RuntimeException('Запис уже оброблено (status=' . $fresh->status . ')');
+                }
+
+                $fresh->update([
                     'status'      => 'approved',
                     'approved_by' => $request->user()->id,
                     'approved_at' => now(),
                 ]);
-                return $this->billing->billTimeLog($log->fresh('contract'));
+
+                return $this->billing->billTimeLog($fresh->fresh('contract'));
             });
         } catch (\Throwable $e) {
             return $this->error('Не вдалося провести платіж: ' . $e->getMessage());
         }
+
+        // Refresh outer reference for notifications/response
+        $log = $log->fresh();
 
         // Notify developer that hours are approved
         if ($log->user) {

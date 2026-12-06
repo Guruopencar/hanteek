@@ -490,6 +490,32 @@ paths:
         '200':
           description: Токен збережено
 
+  /auth/referrer/{code}:
+    get:
+      tags: [Auth]
+      summary: Публічний lookup реферера по коду (для /register?ref=CODE)
+      security: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, example: Y9PIIRNP }
+      responses:
+        '200':
+          description: Знайдено
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  data:
+                    type: object
+                    properties:
+                      code:      { type: string, example: Y9PIIRNP }
+                      full_name: { type: string, example: "Влад Іваненко (Амбасадор)" }
+        '404': { description: Код не знайдено }
+
   # ────────────────────────────────────────────────────────────
   # PUBLIC
   # ────────────────────────────────────────────────────────────
@@ -1189,6 +1215,207 @@ paths:
           description: Виконано
 
   # ────────────────────────────────────────────────────────────
+  # BILLING — time logs, approvals, 80/10/1.5/1/7.5 split
+  # ────────────────────────────────────────────────────────────
+
+  /contracts/{contract}/time-logs:
+    get:
+      tags: [Billing]
+      summary: Список годин по контракту (owner, developer або customer)
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending_approval, approved, rejected] }
+      responses:
+        '200': { description: Список логів }
+    post:
+      tags: [Billing]
+      summary: Залогувати годину (тільки developer, тільки T&M, status→pending_approval)
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hours, logged_date]
+              properties:
+                hours:       { type: number, format: float, minimum: 0.5, maximum: 24 }
+                description: { type: string, maxLength: 500 }
+                logged_date: { type: string, format: date }
+                task_id:     { type: integer, nullable: true }
+      responses:
+        '201': { description: Створено (status=pending_approval, гроші не рухаються) }
+        '400': { description: Не T&M, або не developer }
+
+  /contracts/{contract}/time-logs/{log}:
+    put:
+      tags: [Billing]
+      summary: Редагувати лог (тільки власник лога, тільки поки pending)
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+        - { name: log,      in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Оновлено }
+    delete:
+      tags: [Billing]
+      summary: Видалити лог (тільки власник лога, тільки поки pending)
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+        - { name: log,      in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Видалено }
+
+  /contracts/{contract}/time-logs/{log}/approve:
+    post:
+      tags: [Billing]
+      summary: Підтвердити годину — запускає split 80/10/1.5/1/7.5
+      description: |
+        Атомарна операція під `DB::transaction` + `lockForUpdate` на лозі (захист від
+        подвійного списання).
+        Платник = замовник, якщо `projects.customer_email` для цього контракту вказує
+        на активного юзера з гаманцем; інакше власник контракту.
+        Списується `hours × hourly_rate`. Сума платформи = `amount − сума зарахованих`,
+        що гарантує точне зведення до цента.
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+        - { name: log,      in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Підтверджено, гроші розподілено
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      log: { type: object }
+                      billing:
+                        type: object
+                        properties:
+                          amount:         { type: number, example: 100.00 }
+                          payer_user_id:  { type: integer, example: 12 }
+                          splits:
+                            type: object
+                            properties:
+                              programmer:    { type: object, example: { user_id: 15, amount: 80.00, transaction_id: 42 } }
+                              dev_recruiter: { type: object, example: { user_id: 14, amount: 10.00, transaction_id: 43 } }
+                              blogger:       { type: object, example: { user_id: 11, amount: 1.50,  transaction_id: 44 } }
+                              ambassador:    { type: object, example: { user_id: 10, amount: 1.00,  transaction_id: 45 } }
+                              platform:      { type: object, example: { user_id: 1,  amount: 7.50,  transaction_id: 46 } }
+        '400':
+          description: Лог уже оброблено, або Insufficient funds (нічого не списалося)
+        '403':
+          description: Підтверджувати може тільки власник проекту або замовник
+
+  /contracts/{contract}/time-logs/{log}/reject:
+    post:
+      tags: [Billing]
+      summary: Відхилити годину (гроші не рухаються)
+      parameters:
+        - { name: contract, in: path, required: true, schema: { type: integer } }
+        - { name: log,      in: path, required: true, schema: { type: integer } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rejection_reason: { type: string, maxLength: 500 }
+      responses:
+        '200': { description: Відхилено }
+        '403': { description: Немає прав }
+
+  /approvals:
+    get:
+      tags: [Billing]
+      summary: Крос-контрактний інбокс апрувів (owner + customer)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending_approval, approved, rejected, all], default: pending_approval }
+      responses:
+        '200':
+          description: Логи для перегляду/обробки з payout_preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      total:   { type: integer }
+                      pending: { type: integer }
+                      items:
+                        type: array
+                        items: { type: object }
+
+  # ────────────────────────────────────────────────────────────
+  # NOTIFICATIONS — in-app
+  # ────────────────────────────────────────────────────────────
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Мої нотифікації (до 100 останніх)
+      parameters:
+        - name: unread_only
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Список
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data:
+                    type: object
+                    properties:
+                      unread_count: { type: integer, example: 3 }
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id:         { type: string, format: uuid }
+                            type:       { type: string }
+                            data:
+                              type: object
+                              properties:
+                                kind:        { type: string, enum: [pending, approved, rejected, referral_payout] }
+                                title:       { type: string }
+                                body:        { type: string }
+                                contract_id: { type: integer }
+                                log_id:      { type: integer }
+                            read_at:    { type: string, format: date-time, nullable: true }
+                            created_at: { type: string, format: date-time }
+
+  /notifications/{id}/read:
+    post:
+      tags: [Notifications]
+      summary: Позначити одну нотифікацію прочитаною
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Прочитано }
+
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Позначити всі нотифікації прочитаними
+      responses:
+        '200': { description: Все прочитано }
+
+  # ────────────────────────────────────────────────────────────
   # WALLET
   # ────────────────────────────────────────────────────────────
 
@@ -1427,10 +1654,60 @@ paths:
   /referral/payments:
     get:
       tags: [Referral]
-      summary: Виплати по реферальній програмі
+      summary: Виплати по реферальній програмі (з рольовим summary)
+      description: |
+        Повертає посторінковий список виплат + окремий `summary` агрегований по
+        ВСІХ записах користувача (не по сторінці): `total`, `this_month`, `count`
+        і розподіл по ролях `dev_recruiter | blogger | ambassador`.
+        Кожен item несе `role`, `percent`, `base_amount`, `referred.full_name`,
+        `month_key` (Y-m) — фронт групує по місяцях.
       responses:
         '200':
-          description: Список виплат
+          description: Список + summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:           { type: integer }
+                        amount:       { type: number, example: 1.50 }
+                        role:         { type: string, enum: [dev_recruiter, blogger, ambassador], nullable: true }
+                        percent:      { type: number, example: 1.5 }
+                        base_amount:  { type: number, example: 100.00 }
+                        period_start: { type: string, format: date }
+                        period_end:   { type: string, format: date }
+                        created_at:   { type: string, format: date-time }
+                        month_key:    { type: string, example: "2026-11" }
+                        referred:
+                          type: object
+                          nullable: true
+                          properties:
+                            id:        { type: integer }
+                            full_name: { type: string }
+                  summary:
+                    type: object
+                    properties:
+                      total:      { type: number, example: 11.25 }
+                      this_month: { type: number, example: 11.25 }
+                      count:      { type: integer, example: 7 }
+                      by_role:
+                        type: object
+                        properties:
+                          dev_recruiter: { type: number, example: 0 }
+                          blogger:       { type: number, example: 11.25 }
+                          ambassador:    { type: number, example: 0 }
+                  meta:
+                    type: object
+                    properties:
+                      current_page: { type: integer }
+                      last_page:    { type: integer }
+                      total:        { type: integer }
 
   # ────────────────────────────────────────────────────────────
   # SUPPORT
@@ -1600,6 +1877,10 @@ tags:
     description: Чат і повідомлення
   - name: Referral
     description: Реферальна система
+  - name: Billing
+    description: Трекінг годин, апрув і розподіл платежу 80/10/1.5/1/7.5
+  - name: Notifications
+    description: In-app нотифікації
   - name: Support
     description: Підтримка
   - name: Admin

@@ -11,6 +11,7 @@ use App\Models\ReferralPayment;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Models\Wallet;
+use App\Models\WalletAccount;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -24,10 +25,17 @@ class BillingService
     public const PCT_PLATFORM       = 7.5;
 
     /**
-     * Bill a single ContractTimeLog: debit payer, split 80/10/1.5/1/7.5.
-     * Orphan slices (missing user in chain, no wallet) fall through to Hunteek.
+     * Bill a single ContractTimeLog: debit the resolved payer wallet by
+     * (hours * hourly_rate), credit the 4 referral-chain beneficiaries at
+     * 80/10/1.5/1, and send the remainder (nominal 7.5% + any orphan slices
+     * + rounding drift) to the Hunteek platform wallet.
      *
-     * Must run inside a DB::transaction from the caller.
+     * Invariant: sum(credits) == amount, exactly. Platform receives the
+     * numeric remainder so independent cent rounding on the four fixed
+     * slices never over- or undercharges the payer.
+     *
+     * Caller must wrap this in a DB::transaction + lockForUpdate on the
+     * time log row to prevent double-billing races.
      *
      * @return array{amount: float, payer_user_id: int, splits: array<string, array{user_id: int|null, amount: float, transaction_id: int|null}>}
      */
@@ -47,16 +55,22 @@ class BillingService
 
         $amount = round(((float) $log->hours) * ((float) $contract->hourly_rate), 2);
 
-        $payerWallet = $this->resolvePayerWallet($contract);
+        [$payerWallet, $payerAccount] = $this->resolvePayerWallet($contract);
         if (!$payerWallet) {
             throw new RuntimeException('Cannot resolve payer wallet for contract #' . $contract->id);
         }
+
+        // Lock the payer wallet row so balance reads are consistent under concurrency.
+        $payerWallet = Wallet::whereKey($payerWallet->id)->lockForUpdate()->first();
         if (!$payerWallet->hasEnoughBalance($amount)) {
             throw new RuntimeException('Insufficient funds on payer wallet');
         }
 
-        // Debit payer
+        // Debit payer (wallet aggregate + the specific account if one was named)
         $payerWallet->debit($amount);
+        if ($payerAccount) {
+            WalletAccount::whereKey($payerAccount->id)->lockForUpdate()->decrement('balance', $amount);
+        }
 
         // Resolve beneficiaries
         $programmer    = $contract->developer;                         // 80%
@@ -73,21 +87,22 @@ class BillingService
         ];
 
         $result       = [];
-        $platformPool = round($amount * self::PCT_PLATFORM / 100, 2);
+        $creditedSum  = 0.0;
 
         foreach ($splits as $key => $info) {
-            $slice = round($amount * $info['pct'] / 100, 2);
-            $user  = $info['user'];
+            $slice  = round($amount * $info['pct'] / 100, 2);
+            $user   = $info['user'];
             $wallet = $user?->wallet;
 
-            if ($user && $wallet) {
+            if ($user && $wallet && $slice > 0) {
                 $wallet->credit($slice);
+                $creditedSum = round($creditedSum + $slice, 2);
 
                 $trx = Transaction::create([
                     'uuid'           => (string) Str::uuid(),
                     'from_wallet_id' => $payerWallet->id,
                     'to_wallet_id'   => $wallet->id,
-                    'contract_id'   => $contract->id,
+                    'contract_id'    => $contract->id,
                     'type'           => 'payment',
                     'amount'         => $slice,
                     'currency'       => $wallet->currency ?: 'USD',
@@ -102,7 +117,6 @@ class BillingService
                     ],
                 ]);
 
-                // referral_payments entry for referral-based beneficiaries
                 if (in_array($key, ['dev_recruiter', 'blogger', 'ambassador'], true)) {
                     $referredId = match ($key) {
                         'dev_recruiter' => $programmer?->id,
@@ -127,41 +141,42 @@ class BillingService
 
                 $result[$key] = ['user_id' => $user->id, 'amount' => $slice, 'transaction_id' => $trx->id];
             } else {
-                // Orphan slice → bump platform pool
-                $platformPool = round($platformPool + $slice, 2);
+                // Missing recipient — slice stays with the platform (handled below).
                 $result[$key] = ['user_id' => null, 'amount' => 0.0, 'transaction_id' => null];
             }
         }
 
-        // Platform commission (7.5% + orphan slices) → Hunteek wallet
+        // Platform receives the exact remainder so the four slices + platform always sum to $amount.
+        $platformAmount = round($amount - $creditedSum, 2);
         $platformWallet = $this->resolvePlatformWallet();
-        if ($platformWallet && $platformPool > 0) {
-            $platformWallet->credit($platformPool);
+        if ($platformWallet && $platformAmount > 0) {
+            $platformWallet->credit($platformAmount);
             $platformTrx = Transaction::create([
                 'uuid'           => (string) Str::uuid(),
                 'from_wallet_id' => $payerWallet->id,
                 'to_wallet_id'   => $platformWallet->id,
-                'contract_id'   => $contract->id,
+                'contract_id'    => $contract->id,
                 'type'           => 'commission',
-                'amount'         => $platformPool,
-                'commission'     => $platformPool,
+                'amount'         => $platformAmount,
+                'commission'     => $platformAmount,
                 'currency'       => $platformWallet->currency ?: 'USD',
                 'status'         => 'completed',
                 'processed_at'   => now(),
-                'description'    => 'Комісія Hunteek (7.5% + осиротілі слайси)',
+                'description'    => 'Комісія Hunteek (7.5% + орфан-слайси + rounding)',
                 'meta'           => [
-                    'time_log_id' => $log->id,
-                    'base_amount' => $amount,
-                    'base_pct'    => self::PCT_PLATFORM,
+                    'time_log_id'      => $log->id,
+                    'base_amount'      => $amount,
+                    'nominal_percent'  => self::PCT_PLATFORM,
+                    'credited_sum'     => $creditedSum,
                 ],
             ]);
             $result['platform'] = [
                 'user_id'        => $platformWallet->user_id,
-                'amount'         => $platformPool,
+                'amount'         => $platformAmount,
                 'transaction_id' => $platformTrx->id,
             ];
         } else {
-            $result['platform'] = ['user_id' => null, 'amount' => $platformPool, 'transaction_id' => null];
+            $result['platform'] = ['user_id' => null, 'amount' => $platformAmount, 'transaction_id' => null];
         }
 
         return [
@@ -172,31 +187,39 @@ class BillingService
     }
 
     /**
-     * Payer = customer (if project.customer_email resolves to an active user), else contract owner.
+     * Payer = customer of this specific project (via projects.contract_id == contract.id).
+     * If the project has card_id set, use that WalletAccount; otherwise use the customer's
+     * wallet. Falls back to the contract owner's wallet only when no customer is linked.
+     *
+     * @return array{0: ?Wallet, 1: ?WalletAccount}
      */
-    private function resolvePayerWallet(Contract $contract): ?Wallet
+    private function resolvePayerWallet(Contract $contract): array
     {
-        $project = Project::where('contract_id', $contract->id)->first()
-            ?? Project::where('owner_id', $contract->owner_id)
-                      ->whereNotNull('customer_email')
-                      ->orderByDesc('id')
-                      ->first();
+        $project = Project::where('contract_id', $contract->id)->first();
 
         if ($project && $project->customer_email) {
             $customer = User::where('email', $project->customer_email)
                 ->where('is_active', true)
+                ->with('wallet')
                 ->first();
+
             if ($customer && $customer->wallet) {
-                return $customer->wallet;
+                // Prefer a specific account if the project pins one via card_id
+                if ($project->card_id) {
+                    $account = WalletAccount::where('id', $project->card_id)
+                        ->where('wallet_id', $customer->wallet->id)
+                        ->first();
+                    if ($account) {
+                        return [$customer->wallet, $account];
+                    }
+                }
+                return [$customer->wallet, null];
             }
         }
 
-        return $contract->owner?->wallet;
+        return [$contract->owner?->wallet, null];
     }
 
-    /**
-     * Hunteek platform wallet: platform_user_id setting, else super_admin, else user #1.
-     */
     private function resolvePlatformWallet(): ?Wallet
     {
         $uid = (int) PlatformSetting::get('platform_user_id', 0);

@@ -41,6 +41,17 @@ class ReferralController extends ApiController
     {
         $referralIds = Referral::where('referrer_id', $request->user()->id)->pluck('id');
 
+        $baseQuery = ReferralPayment::whereIn('referral_id', $referralIds);
+        $thisMonth = now()->format('Y-m');
+        $summaryRows = (clone $baseQuery)->with('transaction')->get();
+        $summaryItems = $summaryRows->map(function (ReferralPayment $p) {
+            return [
+                'amount' => (float) $p->amount,
+                'role' => $p->transaction?->meta['role'] ?? null,
+                'month_key' => $p->created_at?->format('Y-m'),
+            ];
+        });
+
         $payments = ReferralPayment::with(['referral.referred.profile', 'transaction'])
             ->whereIn('referral_id', $referralIds)
             ->orderByDesc('created_at')
@@ -66,12 +77,11 @@ class ReferralController extends ApiController
         });
 
         // Summary
-        $thisMonth = now()->format('Y-m');
-        $byRole    = $items->groupBy('role')->map(fn($g) => (float) $g->sum('amount'));
+        $byRole    = $summaryItems->groupBy('role')->map(fn($g) => (float) $g->sum('amount'));
         $summary   = [
-            'total'          => (float) $items->sum('amount'),
-            'this_month'     => (float) $items->where('month_key', $thisMonth)->sum('amount'),
-            'count'          => $items->count(),
+            'total'          => (float) $summaryItems->sum('amount'),
+            'this_month'     => (float) $summaryItems->where('month_key', $thisMonth)->sum('amount'),
+            'count'          => $summaryItems->count(),
             'by_role'        => [
                 'dev_recruiter' => (float) ($byRole['dev_recruiter'] ?? 0),
                 'blogger'       => (float) ($byRole['blogger']       ?? 0),
