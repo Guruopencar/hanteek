@@ -11,6 +11,9 @@ use App\Http\Controllers\Api\Project\ProjectController;
 use App\Http\Controllers\Api\Project\VacancyController;
 use App\Http\Controllers\Api\Project\ApplicationController;
 use App\Http\Controllers\Api\Contract\ContractController;
+use App\Http\Controllers\Api\Contract\MobileContractController;
+use App\Http\Controllers\Api\Contract\DeveloperOfferController;
+use App\Http\Controllers\Api\Contract\TaskCommentController;
 use App\Http\Controllers\Api\Contract\TaskController;
 use App\Http\Controllers\Api\Contract\TimeLogController;
 use App\Http\Controllers\Api\Wallet\WalletController;
@@ -131,8 +134,28 @@ Route::prefix('v1')->group(function () {
 
         // Projects
         Route::apiResource('projects', ProjectController::class);
+        Route::get('projects/{project}/contracts', [ProjectController::class, 'contracts']);
         Route::post('projects/{project}/archive',   [ProjectController::class, 'archive']);
         Route::post('projects/{project}/restore',   [ProjectController::class, 'restore']);
+
+        Route::post('projects/{project}/contracts', [MobileContractController::class, 'create']);
+        Route::get('projects/{project}/offers', [MobileContractController::class, 'projectOffers']);
+        Route::get('projects/{project}/contracts/{contract}/information', [MobileContractController::class, 'contractInfo']);
+        Route::get('projects/{project}/contracts/{contract}/clauses', [MobileContractController::class, 'contractClauses']);
+        Route::put('projects/{project}/contracts/{contract}/clauses', [MobileContractController::class, 'saveContractClauses']);
+        Route::post('projects/{project}/contracts/{contract}/restore', [MobileContractController::class, 'restore']);
+        Route::delete('projects/{project}/contracts/{contract}', [MobileContractController::class, 'delete']);
+
+        Route::get('developers', [MobileContractController::class, 'relatedDevelopers']);
+        Route::get('developers/{developer}', [MobileContractController::class, 'developerDetail']);
+        Route::get('developers/{developer}/contracts', [MobileContractController::class, 'developerContracts']);
+        Route::get('developers/{developer}/offers', [MobileContractController::class, 'developerOffers']);
+        Route::get('me/offers', [DeveloperOfferController::class, 'index']);
+        Route::get('offers/{contract}/information', [MobileContractController::class, 'offerInfo']);
+        Route::post('offers/{contract}/accept', [MobileContractController::class, 'accept']);
+        Route::delete('offers/{contract}', [MobileContractController::class, 'decline']);
+        Route::get('offers/{contract}/clauses', [MobileContractController::class, 'offerClauses']);
+        Route::put('offers/{contract}/clauses', [MobileContractController::class, 'saveOfferClauses']);
 
         // Vacancies
         Route::prefix('projects/{project}')->group(function () {
@@ -151,6 +174,8 @@ Route::prefix('v1')->group(function () {
         Route::delete('applications/{application}',[ApplicationController::class, 'withdraw']);
 
         // Contracts
+        Route::get('contracts/form', [MobileContractController::class, 'form']);
+        Route::get('contracts/developers', [MobileContractController::class, 'developers']);
         Route::prefix('contracts')->group(function () {
             Route::get('/',                         [ContractController::class, 'index']);
             Route::post('/',                        [ContractController::class, 'store']);
@@ -162,14 +187,19 @@ Route::prefix('v1')->group(function () {
             Route::post('/{contract}/cancel',       [ContractController::class, 'cancel']);
         });
 
+        Route::post('projects/{project}/contracts/{contract}/tasks/{task}/timer/{action}',
+            [\App\Http\Controllers\Api\Contract\TaskTimerController::class, 'change'])
+            ->whereIn('action', ['start', 'stop'])->whereNumber(['project', 'contract', 'task']);
+
         // Contract Tasks
         Route::prefix('contracts/{contract}/tasks')->group(function () {
-            Route::get('/',             [TaskController::class, 'index']);
+            Route::get('/',             [TaskController::class, 'index'])->withTrashed();
             Route::post('/',            [TaskController::class, 'store']);
-            Route::get('/{task}',       [TaskController::class, 'show']);
+            Route::get('/{task}',       [TaskController::class, 'show'])->withTrashed();
             Route::put('/{task}',       [TaskController::class, 'update']);
             Route::delete('/{task}',    [TaskController::class, 'destroy']);
             Route::post('/{task}/done', [TaskController::class, 'markDone']);
+            Route::post('/{task}/comments', [TaskCommentController::class, 'store']);
             Route::post('/reorder',     [TaskController::class, 'reorder']);
         });
 

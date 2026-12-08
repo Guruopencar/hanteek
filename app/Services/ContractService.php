@@ -6,6 +6,7 @@ use App\Models\Contract;
 use App\Models\Conversation;
 use App\Models\User;
 use App\Jobs\PublishPendingReviewsJob;
+use Illuminate\Support\Facades\DB;
 
 class ContractService
 {
@@ -29,30 +30,35 @@ class ContractService
 
     public function sign(Contract $contract, User $user): array
     {
-        if ($contract->owner_id === $user->id) {
-            if ($contract->owner_signed_at) {
+        return DB::transaction(function () use ($contract, $user) {
+            $contract = Contract::lockForUpdate()->findOrFail($contract->id);
+            $owner = $contract->owner_id === $user->id;
+            $developer = $contract->developer_id === $user->id;
+
+            if ($owner && $contract->isSignedByOwner()) {
                 return ['success' => false, 'message' => 'Ви вже підписали контракт'];
             }
-            $contract->update(['owner_signed_at' => now()]);
-        }
-
-        if ($contract->developer_id === $user->id) {
-            if ($contract->developer_signed_at) {
+            if ($developer && $contract->isSignedByDeveloper()) {
                 return ['success' => false, 'message' => 'Ви вже підписали контракт'];
             }
-            $contract->update(['developer_signed_at' => now()]);
-        }
+            if (!in_array($contract->status, ['draft', 'pending_signature'], true)) {
+                return ['success' => false, 'message' => 'Цей контракт уже не можна підписати'];
+            }
 
-        // Якщо обидва підписали — активуємо
-        $contract->refresh();
-        if ($contract->isFullySigned()) {
-            $contract->update([
-                'status'     => 'active',
-                'started_at' => now(),
-            ]);
-        }
+            if ($owner) {
+                $contract->owner_signed_at = now();
+            }
+            if ($developer) {
+                $contract->developer_signed_at = now();
+            }
+            if ($contract->isFullySigned()) {
+                $contract->status = 'active';
+                $contract->started_at = now();
+            }
+            $contract->save();
 
-        return ['success' => true, 'message' => 'Контракт підписано'];
+            return ['success' => true, 'message' => 'Контракт підписано'];
+        }, 3);
     }
 
     public function complete(Contract $contract): void

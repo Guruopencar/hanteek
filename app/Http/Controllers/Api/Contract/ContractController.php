@@ -5,10 +5,11 @@ namespace App\Http\Controllers\Api\Contract;
 use App\Http\Controllers\Api\ApiController;
 use App\Http\Resources\ContractResource;
 use App\Models\Contract;
-use App\Models\Conversation;
+use App\Models\ContractTask;
 use App\Services\ContractService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class ContractController extends ApiController
 {
@@ -19,17 +20,18 @@ class ContractController extends ApiController
         $user = $request->user();
         $status = $request->status;
 
-        $query = Contract::with(['owner.profile', 'developer.profile', 'tasks'])
+        $query = Contract::withProjectId()->with(['owner.profile', 'developer.profile', 'tasks'])
             ->where(function ($q) use ($user) {
                 $q->where('owner_id', $user->id)
-                  ->orWhere('developer_id', $user->id);
+                  ->orWhere('developer_id', $user->id)
+                  ->orWhere(fn ($customer) => $customer->forProjectCustomer($user));
             });
 
         if ($status) {
             $query->where('status', $status);
         }
 
-        $contracts = $query->orderByDesc('created_at')->paginate(15);
+        $contracts = $query->orderByDesc('created_at')->orderByDesc('id')->paginate(15);
 
         return $this->paginated($contracts, ContractResource::class);
     }
@@ -57,8 +59,15 @@ class ContractController extends ApiController
 
     public function show(Contract $contract): JsonResponse
     {
-        $this->authorizeContract($contract);
-        $contract->load(['owner.profile', 'developer.profile', 'tasks', 'timeLogs']);
+        $user = auth()->user();
+        $isParticipant = $contract->owner_id === $user->id || $contract->developer_id === $user->id;
+        abort_unless($isParticipant || Contract::whereKey($contract->id)->forProjectCustomer($user)->exists(), 403);
+
+        $contract->load(['owner.profile', 'developer.profile']);
+        if ($isParticipant) {
+            $contract->load(['tasks', 'timeLogs']);
+        }
+
         return $this->success(new ContractResource($contract));
     }
 
@@ -105,19 +114,29 @@ class ContractController extends ApiController
             return $this->forbidden('Тільки власник може завершити контракт');
         }
 
-        if ($contract->status !== 'active') {
-            return $this->error('Можна завершити тільки активний контракт');
-        }
+        return DB::transaction(function () use ($contract) {
+            $locked = Contract::lockForUpdate()->findOrFail($contract->id);
+            if ($locked->status !== 'active') {
+                return $this->error('Можна завершити тільки активний контракт');
+            }
+            $this->contractService->complete($locked);
+            ContractTask::stopRunning(ContractTask::where('contract_id', $locked->id));
 
-        $this->contractService->complete($contract);
-
-        return $this->success(new ContractResource($contract->fresh()), 'Контракт завершено');
+            return $this->success(new ContractResource($locked->refresh()), 'Контракт завершено');
+        });
     }
 
     public function archive(Request $request, Contract $contract): JsonResponse
     {
         $this->authorizeContract($contract);
-        $contract->update(['status' => 'archived', 'deleted_at' => now()]);
+        abort_unless($request->user()->id === $contract->owner_id, 403);
+        DB::transaction(function () use ($contract) {
+            $locked = Contract::lockForUpdate()->findOrFail($contract->id);
+            if ($locked->status !== 'archived') {
+                $locked->update(['status' => 'archived', 'status_before_archive' => $locked->status]);
+                ContractTask::stopRunning(ContractTask::where('contract_id', $locked->id));
+            }
+        });
         return $this->success(null, 'Контракт архівовано');
     }
 
@@ -125,12 +144,17 @@ class ContractController extends ApiController
     {
         $this->authorizeContract($contract);
 
-        if ($contract->status === 'completed') {
-            return $this->error('Завершений контракт не можна скасувати');
-        }
+        return DB::transaction(function () use ($contract) {
+            $locked = Contract::lockForUpdate()->findOrFail($contract->id);
+            if (in_array($locked->status, ['completed', 'archived'], true)) {
+                return $this->error('Завершений або архівований контракт не можна скасувати');
+            }
 
-        $contract->update(['status' => 'cancelled']);
-        return $this->success(null, 'Контракт скасовано');
+            $locked->update(['status' => 'cancelled']);
+            ContractTask::stopRunning(ContractTask::where('contract_id', $locked->id));
+
+            return $this->success(null, 'Контракт скасовано');
+        });
     }
 
     private function authorizeContract(Contract $contract): void

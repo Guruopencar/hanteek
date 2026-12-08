@@ -22,13 +22,27 @@ class TaskResource extends JsonResource
             'is_overdue'       => $this->isOverdue(),
             'completed_at'     => $this->completed_at?->toISOString(),
             'created_at'       => $this->created_at->toISOString(),
-
+            'timer' => $this->when($this->relationLoaded('timerProject'), function () use ($request) {
+                if (!$this->timerProject || $this->isClosed()
+                    || ($request->user()->id === $this->contract->developer_id
+                        && $this->assigned_to !== null && $this->assigned_to !== $request->user()->id)) {
+                    return null;
+                }
+                return [
+                    'logged_seconds' => $this->elapsedTimerSeconds(),
+                    'estimate_seconds' => (int) round((float) $this->estimated_hours * 3600),
+                    'is_running' => $this->timer_started_at !== null,
+                    'can_approve' => false,
+                    'is_approved' => false,
+                ];
+            }),
             'assignee' => $this->whenLoaded('assignee', fn() => [
                 'id'       => $this->assignee->id,
                 'name'     => $this->assignee->name,
                 'full_name'=> $this->assignee->profile?->full_name,
                 'avatar'   => $this->assignee->profile?->avatar,
             ]),
+            'comments' => TaskCommentResource::collection($this->whenLoaded('comments')),
             'creator' => $this->whenLoaded('creator', fn() => [
                 'id'       => $this->creator->id,
                 'full_name'=> $this->creator->profile?->full_name,
